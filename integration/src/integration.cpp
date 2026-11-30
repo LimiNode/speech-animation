@@ -308,6 +308,7 @@ std::vector<SpeechAnimationReceipt> SpeechAnimationPipeline::receipts_for_spans(
         receipt.sample_rate = sample_rate;
         receipt.activity = span.activity;
         receipt.mouth_open = span.mouth_open;
+        receipt.raw_rms = span.raw_rms;
         receipts.push_back(receipt);
     }
     return receipts;

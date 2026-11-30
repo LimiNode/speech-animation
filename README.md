@@ -90,8 +90,8 @@ exposes terminal-fade progress without adding samples to the audio timeline.
 
 `OnlinePredictiveVisemePlanner` is the streaming counterpart to
 `PredictiveVisemePlanner`. It accepts an ordered `PredictedVisemeSpec` sequence
-without a final utterance duration and observes only canonical PCM sample
-ranges:
+without a final utterance duration. Choose one input mode per utterance. With
+sample ranges only, placement uses nominal durations:
 
 ```cpp
 speech_animation::OnlinePredictiveVisemePolicy policy{120};
@@ -112,3 +112,10 @@ and `reset()` is required before another utterance. `reset()` is an
 owner-controlled lifecycle operation; delayed audio callbacks must not call it
 on behalf of an older generation and must use the matching `utterance_id`
 when submitting events instead.
+
+For live speech with analyzer output, submit each fixed hop to
+`planner.observe_acoustic_hop(request_id, span.sample_begin, span.sample_count,
+span.activity, span.raw_rms)` instead of `observe_samples`. Leading silence
+and pauses do not spend the pronunciation sequence; local rises and troughs
+adjust expected vowel timing. The optional result is still a prediction.
+See [acoustic timing and limitations](docs/predictive_acoustics.md).

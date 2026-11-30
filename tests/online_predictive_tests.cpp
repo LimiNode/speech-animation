@@ -1,5 +1,7 @@
 #include <speech_animation/predictive.hpp>
+#include <speech_animation/analyzer.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -49,8 +51,202 @@ static void check_same_cues(const std::vector<PredictedVisemeCue>& left,
     }
 }
 
+// A sustained A, a quiet active consonant and a second energy rise. The
+// activity pattern stays identical while the second nucleus moves.
+static std::vector<PredictedVisemeCue> two_nuclei(unsigned leading_ms, unsigned second_rise_ms,
+                                                  bool insert_impulse = false) {
+    constexpr unsigned rate = 24000, hop = 240;
+    constexpr std::uint64_t base = (1ULL << 54); // Do not convert absolute samples to float.
+    const auto units = PronunciationVisemeMapper::map_sequence({{"a"}, {"f"}, {"o"}});
+    OnlinePredictiveVisemePlanner planner({1920, 3}); // 80 ms nominal per unit
+    planner.begin(77, rate, base, units);
+    std::vector<PredictedVisemeCue> result;
+    for (unsigned ms = 0; ms < leading_ms + 420; ms += 10) {
+        const bool active = ms >= leading_ms;
+        const unsigned relative = active ? ms - leading_ms : 0;
+        const float rms = !active ? 0.0002F : relative < 150 ? 0.08F :
+                          insert_impulse && relative == 200 ? 0.40F :
+                          relative < second_rise_ms ? 0.018F : 0.07F;
+        const auto first = base + ms * 24;
+        if (auto cue = planner.observe_acoustic_hop(77, first, hop,
+                active ? SpeechActivity::Active : SpeechActivity::Silence, rms)) {
+            CHECK(active);
+            CHECK(cue->sample_begin == first && cue->sample_count == hop);
+            CHECK(cue->estimate.evidence == AnimationEvidence::PredictedPronunciation);
+            CHECK(cue->estimate.confidence == 1.0F);
+            CHECK(planner.published_sample_end() == first + hop);
+            cue->sample_begin -= base + leading_ms * 24; // Compare speech-relative timing.
+            result.push_back(*cue);
+        }
+        CHECK(planner.observed_sample_end() == first + hop);
+    }
+    CHECK(planner.complete(77).empty());
+    return result;
+}
+
+static void test_acoustic_hops() {
+    auto earlier = two_nuclei(0, 200);
+    auto later = two_nuclei(0, 240);
+    check_same_cues(two_nuclei(300, 240), later);
+    check_same_cues(two_nuclei(0, 240, true), later); // A burst alone is not a nucleus.
+    CHECK(earlier.size() > 26 && later.size() > 26);
+    for (unsigned i = 0; i < 20; ++i)
+        CHECK(earlier[i].estimate.value == later[i].estimate.value);
+    CHECK(earlier[23].estimate.value == Viseme::O);
+    CHECK(later[23].estimate.value == Viseme::FV);
+    CHECK(later[26].estimate.value == Viseme::O); // Nominal plan ended at 240 ms.
+
+    auto units = PronunciationVisemeMapper::map_sequence({{"a"}, {"sil"}, {"p"}, {"o"}});
+    CHECK(units[1].separator == PronunciationBreak::Word &&
+          units[2].separator == PronunciationBreak::None);
+    OnlinePredictiveVisemePlanner planner({80, 16});
+    planner.begin(3, 1000, 0, units);
+    for (unsigned t = 0; t < 50; t += 10) {
+        auto cue = planner.observe_acoustic_hop(3, t, 10, SpeechActivity::Active, 0.03F);
+        CHECK(cue && cue->estimate.value == Viseme::A);
+    }
+    for (unsigned t = 50; t < 350; t += 10)
+        CHECK(!planner.observe_acoustic_hop(3, t, 10, SpeechActivity::Silence, 0.0002F));
+    CHECK(planner.published_sample_end() == 50);
+    auto closure = planner.observe_acoustic_hop(3, 350, 7, SpeechActivity::Active, 0.02F);
+    CHECK(closure.has_value());
+    check_cue(*closure, 350, 7, Viseme::Closed); // Real break consumed sil, not the following p.
+    CHECK(closure->estimate.confidence == units[2].estimate.confidence);
+    bool mixed = false;
+    try { (void)planner.observe_samples(3, 357, 10); } catch (const std::logic_error&) { mixed = true; }
+    CHECK(mixed);
+    for (const float rms : {-0.2F, 1.1F, std::numeric_limits<float>::quiet_NaN()}) {
+        bool rejected = false;
+        try { (void)planner.observe_acoustic_hop(3, 357, 10, SpeechActivity::Active, rms); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+        CHECK(planner.observed_sample_end() == 357);
+    }
+    planner.cancel(3);
+    bool late = false;
+    try { (void)planner.observe_acoustic_hop(3, 357, 10, SpeechActivity::Active, 0.02F); }
+    catch (const std::logic_error&) { late = true; }
+    CHECK(late && planner.complete(3).empty());
+    planner.reset();
+    planner.begin(4, 1000, 0, units);
+    CHECK(planner.observe_samples(4, 0, 80).size() == 1);
+    mixed = false;
+    try { (void)planner.observe_acoustic_hop(4, 80, 10, SpeechActivity::Active, 0.02F); }
+    catch (const std::logic_error&) { mixed = true; }
+    CHECK(mixed);
+
+    // Text spaces/punctuation are not predicted bilabials during voiced PCM.
+    // Leading/trailing punctuation costs no active samples; actual p remains.
+    auto separated = PronunciationVisemeMapper::map_sequence({
+        {"sil"}, {"a"}, {"sil"}, {"sp"}, {"p"}, {"sil"}, {"o"}, {"pau"}});
+    auto spoken = PronunciationVisemeMapper::map_sequence({{"a"}, {"p"}, {"o"}});
+    OnlinePredictiveVisemePlanner plain({80, 16}), punctuated({80, 16});
+    plain.begin(5, 1000, 0, spoken);
+    punctuated.begin(5, 1000, 0, separated);
+    bool saw_p = false, saw_tail_fallback = false;
+    for (unsigned t = 0; t < 550; t += 10) {
+        auto reference = plain.observe_acoustic_hop(5, t, 10, SpeechActivity::Active, 0.06F);
+        auto cue = punctuated.observe_acoustic_hop(5, t, 10, SpeechActivity::Active, 0.06F);
+        CHECK(bool(cue) == bool(reference));
+        if (!cue) { saw_tail_fallback = true; continue; }
+        CHECK(cue->estimate.value == reference->estimate.value);
+        CHECK(cue->estimate.confidence == reference->estimate.confidence);
+        saw_p = saw_p || cue->estimate.value == Viseme::Closed;
+    }
+    CHECK(saw_p && saw_tail_fallback);
+}
+
+static void test_acoustic_partition_invariance() {
+    constexpr unsigned rate = 24000;
+    std::vector<float> pcm(16007);
+    for (unsigned i = 0; i < pcm.size(); ++i) {
+        const float amplitude = i < 7200 || (i > 9800 && i < 12400) ? 0.0001F : 0.025F;
+        pcm[i] = amplitude * static_cast<float>(std::sin(i * 0.054));
+    }
+    const auto run = [&](std::vector<unsigned> cuts) {
+        SpeechAnimationAnalyzer analyzer;
+        OnlinePredictiveVisemePlanner planner({1800, 8});
+        planner.begin(1, rate, 0, sequence());
+        std::vector<PredictedVisemeCue> result;
+        const auto accept = [&](const std::vector<SpeechAnimationSpan>& spans) {
+            for (const auto& hop : spans) {
+                if (auto cue = planner.observe_acoustic_hop(1, hop.sample_begin, hop.sample_count,
+                                                            hop.activity, hop.raw_rms)) {
+                    CHECK(hop.activity == SpeechActivity::Active && cue->sample_begin >= 7200);
+                    result.push_back(*cue);
+                }
+            }
+        };
+        std::size_t index = 0;
+        for (unsigned offset = 0; offset < pcm.size();) {
+            const auto count = std::min(cuts[index++ % cuts.size()],
+                                        static_cast<unsigned>(pcm.size()) - offset);
+            accept(analyzer.feed({1, offset, rate, pcm.data() + offset, count}));
+            offset += count;
+        }
+        accept(analyzer.flush());
+        CHECK(planner.complete(1).empty() && !result.empty());
+        return result;
+    };
+    auto reference = run({static_cast<unsigned>(pcm.size())});
+    check_same_cues(run({111, 1, 1920, 19, 703}), reference);
+    check_same_cues(run({1}), reference);
+}
+
+static void test_phrase_breaks_and_tempo() {
+    const auto a_o = PronunciationVisemeMapper::map_sequence({{"a"}, {"pau"}, {"o"}});
+    // The absolute gate stays active: only waveform contrast marks the break.
+    // With no measured break, the same punctuation must not stall the sentence.
+    for (bool with_valley : {false, true}) {
+        OnlinePredictiveVisemePlanner planner({80, 8});
+        planner.begin(1, 1000, 0, a_o);
+        unsigned first_o = 1000;
+        for (unsigned t = 0; t < 600; t += 10) {
+            const float level = with_valley && t >= 140 && t < 350 ? 0.004F : 0.16F;
+            auto cue = planner.observe_acoustic_hop(1, t, 10, SpeechActivity::Active, level);
+            if (with_valley && t >= 180 && t < 350) CHECK(!cue);
+            CHECK(!cue || cue->estimate.value != Viseme::Closed);
+            if (cue && cue->estimate.value == Viseme::O) first_o = std::min(first_o, t);
+        }
+        CHECK(with_valley ? first_o == 350 : first_o < 400);
+    }
+    OnlinePredictiveVisemePlanner quiet({600, 1});
+    quiet.begin(1, 1000, 0, PronunciationVisemeMapper::map_sequence({{"a"}}));
+    unsigned quiet_resumed = 0;
+    for (unsigned t = 0; t < 650; t += 10) {
+        auto cue = quiet.observe_acoustic_hop(1, t, 10, SpeechActivity::Active,
+                                             t < 100 ? 0.16F : 0.003F);
+        if (t >= 140 && t < 350) CHECK(!cue);
+        if (t >= 350 && cue && !quiet_resumed) quiet_resumed = t;
+    }
+    CHECK(quiet_resumed >= 350 && quiet_resumed <= 510);
+
+    // The input AFTER the second matched nucleus is the same flat plateau.
+    // Its next unit can move only from the cadence learned on the first pair.
+    const auto following_vowel_gap = [](unsigned fall_ms, unsigned second_ms) {
+        OnlinePredictiveVisemePlanner planner({80, 8});
+        planner.begin(1, 1000, 0,
+            PronunciationVisemeMapper::map_sequence({{"a"}, {"f"}, {"o"}, {"f"}, {"u"}}));
+        unsigned first_o = 0;
+        for (unsigned t = 0; t < 1000; t += 10) {
+            auto cue = planner.observe_acoustic_hop(1, t, 10, SpeechActivity::Active,
+                             t >= fall_ms && t < second_ms ? 0.025F : 0.12F);
+            if (cue && cue->estimate.value == Viseme::O && !first_o) first_o = t;
+            if (cue && cue->estimate.value == Viseme::U) {
+                CHECK(first_o != 0 && first_o >= second_ms);
+                return t - first_o;
+            }
+        }
+        throw std::runtime_error("expected third vowel");
+    };
+    CHECK(following_vowel_gap(140, 210) >= following_vowel_gap(50, 110) + 40);
+}
+
 int main() {
     try {
+        test_acoustic_hops();
+        test_acoustic_partition_invariance();
+        test_phrase_breaks_and_tempo();
         const OnlinePredictiveVisemePolicy policy{120, 16};
 
         // Full output appears incrementally, while the incomplete current

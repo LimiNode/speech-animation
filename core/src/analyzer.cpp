@@ -32,7 +32,8 @@ SpeechAnimationAnalyzer::SpeechAnimationAnalyzer(AnalyzerConfig config)
                         std::isfinite(config_.normalizer_attack_ms) &&
                         std::isfinite(config_.normalizer_release_ms) &&
                         std::isfinite(config_.silence_threshold) &&
-                        std::isfinite(config_.silence_floor);
+                        std::isfinite(config_.silence_floor) &&
+                        std::isfinite(config_.activity_floor_rms);
     const bool hop_duration_valid = config_.output_hop_samples != 0 ||
                                     (std::isfinite(config_.output_hop_ms) &&
                                      config_.output_hop_ms > 0.0F);
@@ -40,7 +41,8 @@ SpeechAnimationAnalyzer::SpeechAnimationAnalyzer(AnalyzerConfig config)
         config_.mouth_attack_ms < 0.0F || config_.mouth_release_ms < 0.0F ||
         config_.normalizer_attack_ms < 0.0F || config_.normalizer_release_ms < 0.0F ||
         config_.silence_threshold < 0.0F || config_.silence_threshold > 1.0F ||
-        config_.silence_floor < 0.0F || !hop_duration_valid) {
+        config_.silence_floor < 0.0F || config_.activity_floor_rms < 0.0F ||
+        config_.activity_floor_rms > 1.0F || !hop_duration_valid) {
         throw std::invalid_argument("invalid speech animation analyzer configuration");
     }
 }
@@ -66,6 +68,7 @@ std::vector<SpeechAnimationSpan> SpeechAnimationAnalyzer::feed(const PcmChunk& c
     if (!initialized_) {
         sample_rate_ = chunk.sample_rate;
         initialize_hop_grid(chunk.sample_begin);
+        gate_alpha_ = coefficient(3.0F);
         initialized_ = true;
         utterance_id_ = chunk.utterance_id;
         next_sample_position_ = chunk.sample_begin;
@@ -113,13 +116,12 @@ void SpeechAnimationAnalyzer::reset() {
     sample_rate_ = 0;
     hop_samples_ = 0;
     current_hop_begin_ = 0;
-    current_hop_count_ = 0;
-    energy_sum_ = 0.0;
-    mouth_sum_ = 0.0;
-    active_count_ = 0;
+    clear_hop_accumulator();
     energy_state_ = 0.0F;
     normalizer_state_ = 0.0F;
     mouth_state_ = 0.0F;
+    gate_power_ = 0.0F;
+    gate_open_ = false;
 }
 
 SpeechAnimationSpan SpeechAnimationAnalyzer::process_sample(std::uint64_t utterance_id,
@@ -130,6 +132,11 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::process_sample(std::uint64_t uttera
     }
     const float magnitude = std::min(1.0F, std::fabs(sample));
     const float target_power = magnitude * magnitude;
+    // A short absolute-level envelope is independent of the much slower
+    // animation release and of the adaptive gain, including at utterance start.
+    gate_power_ += gate_alpha_ * (target_power - gate_power_);
+    const float gate_level = config_.activity_floor_rms * (gate_open_ ? 0.5F : 1.0F);
+    gate_open_ = config_.activity_floor_rms == 0.0F || gate_power_ > gate_level * gate_level;
     const float energy_alpha = target_power > energy_state_
         ? coefficient(config_.energy_attack_ms)
         : coefficient(config_.energy_release_ms);
@@ -141,7 +148,8 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::process_sample(std::uint64_t uttera
         : coefficient(config_.normalizer_release_ms);
     normalizer_state_ += normalizer_alpha * (raw_energy - normalizer_state_);
     const float denominator = std::max(config_.silence_floor, normalizer_state_);
-    const float normalized_energy = clamp01(raw_energy / denominator);
+    const float normalized_energy = gate_open_ && denominator > 0.0F
+        ? clamp01(raw_energy / denominator) : 0.0F;
 
     const float target_mouth = normalized_energy <= config_.silence_threshold
         ? 0.0F
@@ -150,7 +158,7 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::process_sample(std::uint64_t uttera
     const float mouth_alpha = target_mouth > mouth_state_
         ? coefficient(config_.mouth_attack_ms)
         : coefficient(config_.mouth_release_ms);
-    mouth_state_ += mouth_alpha * (target_mouth - mouth_state_);
+    mouth_state_ = gate_open_ ? mouth_state_ + mouth_alpha * (target_mouth - mouth_state_) : 0.0F;
 
     const bool active = normalized_energy > config_.silence_threshold;
     SpeechAnimationSpan span;
@@ -159,6 +167,7 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::process_sample(std::uint64_t uttera
     span.sample_count = 1;
     span.sample_rate = sample_rate_;
     span.energy = normalized_energy;
+    span.raw_rms = magnitude;
     span.mouth_open = clamp01(mouth_state_);
     span.activity = active ? SpeechActivity::Active : SpeechActivity::Silence;
     span.viseme.reset();
@@ -185,6 +194,7 @@ void SpeechAnimationAnalyzer::accumulate(const SpeechAnimationSpan& sample_span)
         current_hop_begin_ = sample_span.sample_begin;
     }
     energy_sum_ += static_cast<double>(sample_span.energy);
+    raw_power_sum_ += static_cast<double>(sample_span.raw_rms) * sample_span.raw_rms;
     mouth_sum_ += static_cast<double>(sample_span.mouth_open);
     if (sample_span.activity == SpeechActivity::Active) {
         ++active_count_;
@@ -199,6 +209,7 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::finish_hop() {
     span.sample_count = current_hop_count_;
     span.sample_rate = sample_rate_;
     span.energy = static_cast<float>(energy_sum_ / static_cast<double>(current_hop_count_));
+    span.raw_rms = static_cast<float>(std::sqrt(raw_power_sum_ / current_hop_count_));
     span.mouth_open = static_cast<float>(mouth_sum_ / static_cast<double>(current_hop_count_));
     span.activity = active_count_ == 0 ? SpeechActivity::Silence : SpeechActivity::Active;
     span.viseme.reset();
@@ -210,6 +221,7 @@ SpeechAnimationSpan SpeechAnimationAnalyzer::finish_hop() {
 void SpeechAnimationAnalyzer::clear_hop_accumulator() noexcept {
     current_hop_count_ = 0;
     energy_sum_ = 0.0;
+    raw_power_sum_ = 0.0;
     mouth_sum_ = 0.0;
     active_count_ = 0;
 }
