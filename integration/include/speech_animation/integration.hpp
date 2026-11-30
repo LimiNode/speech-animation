@@ -54,6 +54,9 @@ struct SpeechAnimationReceipt {
     PipelineState terminal_state = PipelineState::Active;
     std::uint32_t terminal_fade_sample_count = 0;
 
+    // Local planner input, not a wire-schema change. Zero for a terminal cue.
+    float raw_rms = 0.0F;
+
     std::string to_json() const;
 };
 
