@@ -13,6 +13,14 @@ remains available; mixing modes within an utterance is rejected.
 The result is at most one immutable cue for the observed hop. Text determines
 which shape is expected. The waveform changes only its timing:
 
+- A sequence of at least two adjacent copies of the same vowel, with only
+  optional outer separators (for example `иии` or `ууу!`), is a homogeneous
+  pronunciation hint. It may be one sustained sound or several separate ones.
+  Each new active rise must persist for 20 ms before a cue is published; silence
+  and envelope falls emit nothing. The same vowel may return after a real pause.
+  This does not resurrect final vowels in ordinary words or skip a consonant,
+  internal word separator, or change of vowel. The lowest provider confidence
+  across the repeated units is retained. It is not phoneme recognition.
 - Silence emits no cue and does not spend pronunciation time. A valley at
   least 20 dB below the recent speech peak for 30 ms also suspends text
   progression, even if the absolute activity gate remains open. The peak
@@ -30,6 +38,12 @@ which shape is expected. The waveform changes only its timing:
   through the rest of the words. A drop below 55% of the local peak releases
   the nucleus. The previous unit and a matched vowel retain at least half a
   nominal duration; the matched vowel can stretch to twice its nominal duration.
+  At the very end, a matched vowel (including adjacent repeated units of the
+  same shape on the same uninterrupted nucleus) has no nominal time limit:
+  the shape can sustain as long as that nucleus does. A 200 ms peak half-life
+  for the terminal nucleus lets it follow a gradual decrease in volume.
+  A sharp envelope fall or silence still ends the sustain; this does not add
+  a vowel to unshaped tails or hold one over a following consonant.
 - A missing rise cannot stall the text clock indefinitely: a consonant
   immediately before a vowel waits at most 1.5 nominal durations, rounded to
   a hop. When the sequence is exhausted the planner emits nothing, leaving

@@ -152,6 +152,8 @@ private:
         bool allow_partial);
     void validate_event_utterance(std::uint64_t utterance_id) const;
     void validate_observation(std::uint64_t id, std::uint64_t begin, std::uint32_t count) const;
+    std::optional<PredictedVisemeCue> observe_repeated_vowel(
+        std::uint64_t first, std::uint32_t count, SpeechActivity activity, float rms, float peak_decay);
 
     OnlinePredictiveVisemePolicy policy_;
     OnlinePredictiveVisemeState state_ = OnlinePredictiveVisemeState::Idle;
@@ -164,6 +166,7 @@ private:
     std::size_t next_segment_ = 0;
     bool acoustic_mode_ = false;
     AcousticTiming timing_;
+    std::optional<VisemeEstimate> repeated_vowel_;
 };
 
 /// Allocates a known pronunciation/viseme sequence onto an utterance clock.

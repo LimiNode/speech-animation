@@ -273,6 +273,24 @@ void OnlinePredictiveVisemePlanner::begin(
     // Commit only after every input has passed validation. A rejected begin
     // therefore leaves the planner Idle and reusable.
     segments_ = std::move(planned);
+    // A homogeneous spelling such as "иии" may be synthesized as one long
+    // vowel or several separated ones. Do not spend its letters as durations.
+    repeated_vowel_.reset();
+    auto first = std::find_if(segments_.begin(), segments_.end(), [](const Segment& segment) {
+        return segment.separator == PronunciationBreak::None;
+    });
+    auto last = std::find_if(segments_.rbegin(), segments_.rend(), [](const Segment& segment) {
+        return segment.separator == PronunciationBreak::None;
+    }).base();
+    if (first != segments_.end() && last - first >= 2 && is_vowel(first->estimate.value) &&
+        std::all_of(first, last, [&](const Segment& segment) {
+            return segment.separator == PronunciationBreak::None &&
+                   segment.estimate.value == first->estimate.value;
+        })) {
+        repeated_vowel_ = first->estimate;
+        for (auto unit = first; unit != last; ++unit)
+            repeated_vowel_->confidence = std::min(repeated_vowel_->confidence, unit->estimate.confidence);
+    }
     utterance_id_ = utterance_id;
     sample_rate_ = sample_rate;
     first_sample_ = first_sample;
@@ -323,8 +341,8 @@ std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_acousti
     const auto hundred_ms = std::max<std::uint32_t>(1, sample_rate_ / 10);
     // A phrase can have a deep valley even while the absolute activity gate
     // remains open. Use local contrast only for text timing, never for PCM.
-    t.recent_peak = std::max(std::min(2 * t.previous_rms, rms), t.recent_peak * static_cast<float>(
-        std::exp2(-double(count) / (0.4 * sample_rate_))));
+    const auto peak_decay = static_cast<float>(std::exp2(-double(count) / (0.4 * sample_rate_)));
+    t.recent_peak = std::max(std::min(2 * t.previous_rms, rms), t.recent_peak * peak_decay);
     t.previous_rms = rms; // A single plosive must not suppress subsequent quiet speech.
     const bool weak = rms < t.recent_peak * (t.weak_samples ? 0.16F : 0.10F);
     t.weak_samples = weak ? t.weak_samples + count : 0;
@@ -333,6 +351,7 @@ std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_acousti
         t.recent_peak = rms;
         t.weak_samples = 0;
     }
+    if (repeated_vowel_) return observe_repeated_vowel(first, count, activity, rms, peak_decay);
     if (activity == SpeechActivity::Silence ||
         t.weak_samples >= std::max<std::uint32_t>(1, hundred_ms * 3 / 10)) {
         if (t.silence < hundred_ms && t.silence + count >= hundred_ms) {
@@ -385,10 +404,17 @@ std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_acousti
     next_segment_ = spoken;
     if (next_segment_ == segments_.size()) return std::nullopt;
 
+    const auto& current = segments_[next_segment_];
+    const auto following = next_spoken(next_segment_ + 1);
+    const bool vowel = is_vowel(current.estimate.value);
+    const bool final_vowel = vowel && following == segments_.size();
+
     // A sustained rise from a trough suggests a syllable nucleus; a single
     // impulse does not. Relative levels also work on quiet, active speech.
     if (t.in_nucleus) {
-        t.peak = std::max(t.peak, rms);
+        // A terminal nucleus may get gradually quieter without ending. Use a
+        // 200 ms peak half-life there, retaining the normal release for other units.
+        t.peak = std::max(final_vowel ? t.peak * peak_decay * peak_decay : t.peak, rms);
         if (rms <= t.peak * 0.55F) {
             t.in_nucleus = false;
             t.candidate_at.reset();
@@ -412,17 +438,25 @@ std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_acousti
     }
 
     const bool candidate = t.candidate_at && observed_end_ - *t.candidate_at <= hundred_ms;
-    const auto& current = segments_[next_segment_];
     const auto nominal = std::max<std::uint64_t>(1, std::llround(current.sample_count * t.tempo));
-    const bool vowel = is_vowel(current.estimate.value);
-    const auto following = next_spoken(next_segment_ + 1);
     const bool before_vowel = following < segments_.size() &&
                               is_vowel(segments_[following].estimate.value);
-    // Bound both corrections: weak/missed nuclei must never stall the text,
-    // and a transient cannot skip words. Only one adjacent unit may advance.
+    // Repeated vowel units can represent one sustained sound (e.g. "aaaa").
+    // An unclaimed new nucleus or a different intervening unit must not extend it.
+    if (final_vowel && !t.matched && t.elapsed >= nominal && t.in_nucleus &&
+        !t.candidate_at && t.last_vowel) {
+        t.matched = std::all_of(segments_.begin() + *t.last_vowel,
+                                segments_.begin() + next_segment_, [&](const Segment& segment) {
+            return segment.separator == PronunciationBreak::None &&
+                   segment.estimate.value == current.estimate.value;
+        });
+    }
+
+    // Bound corrections before the end: weak/missed nuclei must never stall
+    // the text, and a transient cannot skip words.
     bool advance = t.elapsed >= nominal;
     if (vowel && t.matched) {
-        advance = t.elapsed >= nominal * 2 ||
+        advance = (!final_vowel && t.elapsed >= nominal * 2) ||
                   (t.elapsed >= (nominal + 1) / 2 && (!t.in_nucleus || candidate));
     } else if (!vowel && before_vowel) {
         advance = t.elapsed >= nominal + (nominal + 1) / 2 ||
@@ -472,6 +506,43 @@ std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_acousti
     return PredictedVisemeCue{first, count, estimate};
 }
 
+std::optional<PredictedVisemeCue> OnlinePredictiveVisemePlanner::observe_repeated_vowel(
+    std::uint64_t first, std::uint32_t count, SpeechActivity activity, float rms, float peak_decay) {
+    auto& t = timing_;
+    if (activity == SpeechActivity::Silence ||
+        t.weak_samples >= std::max<std::uint64_t>(1, std::uint64_t{sample_rate_} * 3 / 100)) {
+        t.in_nucleus = false;
+        t.rising = 0;
+        t.peak = 0;
+        t.valley = rms;
+        return std::nullopt;
+    }
+    if (t.in_nucleus) {
+        t.peak = std::max(rms, t.peak * peak_decay * peak_decay);
+        if (rms <= t.peak * 0.55F) {
+            t.in_nucleus = false;
+            t.rising = 0;
+            t.valley = rms;
+            t.peak = 0;
+            return std::nullopt;
+        }
+    } else {
+        if (rms > t.valley * 1.5F && rms >= t.recent_peak * 0.16F) {
+            t.rising += count;
+            t.peak = std::max(t.peak, rms);
+        } else {
+            t.rising = 0;
+            t.peak = 0;
+            t.valley = std::min(t.valley, rms);
+        }
+        // A single transient, even after a pause, cannot re-open the vowel.
+        if (t.rising < std::max<std::uint32_t>(1, sample_rate_ / 50)) return std::nullopt;
+        t.in_nucleus = true;
+    }
+    published_end_ = observed_end_;
+    return PredictedVisemeCue{first, count, *repeated_vowel_};
+}
+
 std::vector<PredictedVisemeCue> OnlinePredictiveVisemePlanner::complete(
     std::uint64_t utterance_id) {
     validate_event_utterance(utterance_id);
@@ -510,6 +581,7 @@ void OnlinePredictiveVisemePlanner::reset() noexcept {
     next_segment_ = 0;
     acoustic_mode_ = false;
     timing_ = {};
+    repeated_vowel_.reset();
 }
 
 std::vector<PredictedVisemeCue> OnlinePredictiveVisemePlanner::publish_available(
