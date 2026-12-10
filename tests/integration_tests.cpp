@@ -58,6 +58,7 @@ int main() {
         CHECK(first.front().input_first_sample == 0);
         CHECK(first.front().input_sample_count == 16);
         CHECK(first.front().activity == SpeechActivity::Active);
+        CHECK(std::abs(first.front().raw_rms - 0.8F) < 1e-6F);
         CHECK(first.front().mouth_open > 0.0F);
 
         CHECK(pipeline.push(chunk(7, 16, 48000, 16, 0.8F)) == QueuePushResult::Accepted);
@@ -70,6 +71,7 @@ int main() {
         CHECK(terminal.back().terminal_state == PipelineState::Cancelled);
         CHECK(terminal.back().activity == SpeechActivity::Silence);
         CHECK(terminal.back().mouth_open == 0.0F);
+        CHECK(terminal.back().raw_rms == 0.0F);
         CHECK(terminal.back().kind == SpeechAnimationReceiptKind::TerminalFade);
         CHECK(terminal.back().to_json().find("\"kind\":\"terminal_fade\"") !=
               std::string::npos);
@@ -94,6 +96,7 @@ int main() {
             const auto json = receipt.to_json();
             CHECK(json.find("\"request_id\":7") != std::string::npos);
             CHECK(json.find("\"mouth_open\":") != std::string::npos);
+            CHECK(json.find("\"raw_rms\":") != std::string::npos);
         };
         for (const auto& receipt : first) verify_range(receipt);
         for (const auto& receipt : terminal) verify_range(receipt);
@@ -126,6 +129,7 @@ int main() {
             CHECK(immediate_receipts[i].output_sample_count == delayed_receipts[i].output_sample_count);
             CHECK(immediate_receipts[i].activity == delayed_receipts[i].activity);
             CHECK(immediate_receipts[i].mouth_open == delayed_receipts[i].mouth_open);
+            CHECK(immediate_receipts[i].raw_rms == delayed_receipts[i].raw_rms);
             CHECK(immediate_receipts[i].terminal_fade_sample_count ==
                   delayed_receipts[i].terminal_fade_sample_count);
         }

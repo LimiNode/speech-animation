@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#define SPEECH_ANIMATION_HAS_ACOUSTIC_HOPS 1
+
 namespace speech_animation {
 
 /// Pronunciation-independent context supplied by an application/provider.
@@ -28,10 +30,13 @@ struct PronunciationUnit {
     float duration_weight = 1.0F;
 };
 
+enum class PronunciationBreak { None, Word, Phrase };
+
 /// One expected mouth shape with a provider-assigned relative duration.
 struct PredictedVisemeSpec {
     VisemeEstimate estimate;
     float duration_weight = 1.0F;
+    PronunciationBreak separator = PronunciationBreak::None; // Not a bilabial closure.
 };
 
 class PronunciationVisemeMapper {
@@ -65,8 +70,8 @@ enum class OnlinePredictiveVisemeState {
 };
 
 // Places a pronunciation sequence incrementally while the final PCM duration
-// is unknown. It consumes sample ranges only; the audio producer remains
-// untouched and no wall-clock timestamps are observed.
+// is unknown. Select nominal sample ranges OR acoustic hops for an utterance;
+// the audio producer remains untouched and no wall-clock timestamps are observed.
 class OnlinePredictiveVisemePlanner {
 public:
     explicit OnlinePredictiveVisemePlanner(
@@ -89,6 +94,14 @@ public:
         std::uint64_t utterance_id,
         std::uint64_t first_sample,
         std::uint32_t sample_count);
+
+    // One analyzer hop (normally 10 ms), including silence and the final partial
+    // hop. rms is linear, before adaptive normalization. Ranges must be on the
+    // same fixed sample grid regardless of input callbacks. Returned cues cover
+    // only this hop; earlier output is never revised. Do not mix input modes.
+    std::optional<PredictedVisemeCue> observe_acoustic_hop(
+        std::uint64_t utterance_id, std::uint64_t first_sample, std::uint32_t sample_count,
+        SpeechActivity activity, float rms);
 
     // Publishes a final clipped interval only when it intersects observed PCM.
     // Repeated completion is idempotent.
@@ -113,12 +126,34 @@ private:
         std::uint64_t sample_begin = 0;
         std::uint32_t sample_count = 0;
         VisemeEstimate estimate;
+        PronunciationBreak separator;
+    };
+
+    struct AcousticTiming {
+        std::uint64_t elapsed = 0; // Active samples spent on the current unit.
+        std::uint64_t silence = 0;
+        std::uint64_t rising = 0;
+        float valley = 0;
+        float peak = 0;
+        bool in_nucleus = false;
+        bool matched = false;
+        std::optional<std::uint64_t> candidate_at;
+        float recent_peak = 0;
+        float previous_rms = 0;
+        std::uint64_t weak_samples = 0;
+        std::uint64_t active_samples = 0;
+        std::optional<std::size_t> last_vowel;
+        std::uint64_t last_nucleus = 0;
+        double tempo = 1;
     };
 
     std::vector<PredictedVisemeCue> publish_available(
         std::uint64_t observed_end,
         bool allow_partial);
     void validate_event_utterance(std::uint64_t utterance_id) const;
+    void validate_observation(std::uint64_t id, std::uint64_t begin, std::uint32_t count) const;
+    std::optional<PredictedVisemeCue> observe_repeated_vowel(
+        std::uint64_t first, std::uint32_t count, SpeechActivity activity, float rms, float peak_decay);
 
     OnlinePredictiveVisemePolicy policy_;
     OnlinePredictiveVisemeState state_ = OnlinePredictiveVisemeState::Idle;
@@ -129,6 +164,9 @@ private:
     std::uint64_t published_end_ = 0;
     std::vector<Segment> segments_;
     std::size_t next_segment_ = 0;
+    bool acoustic_mode_ = false;
+    AcousticTiming timing_;
+    std::optional<VisemeEstimate> repeated_vowel_;
 };
 
 /// Allocates a known pronunciation/viseme sequence onto an utterance clock.
