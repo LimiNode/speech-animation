@@ -86,6 +86,15 @@ those symbols to the small semantic `Viseme` taxonomy. The mapper is
 conservative: unsupported symbols become low-confidence `Neutral`, and no
 audio amplitude is treated as phoneme evidence.
 
+`speech_animation/spelling.hpp` offers `pronunciation_from_spelling()` for
+applications without a phoneme provider. It is the shared low-confidence
+English/Russian approximation used by both live and recorded-input examples:
+ASCII and Cyrillic case folding, a few English letter pairs, approximate
+Cyrillic mouth shapes, and collapsed word/phrase separators. It ignores
+unsupported characters and Cyrillic hard/soft signs; it is not G2P.
+The default 4096-unit bound returns no sequence on overflow, preserving the
+audio-reactive fallback instead of a misleading partial phrase.
+
 ASCII normalization changes only `A`-`Z`; all other bytes, including UTF-8,
 are preserved byte-for-byte. An empty pronunciation symbol is unknown rather
 than silence. Explicit pause markers map to low-confidence `Closed`, while

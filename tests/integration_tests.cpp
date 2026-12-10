@@ -96,6 +96,7 @@ int main() {
             const auto json = receipt.to_json();
             CHECK(json.find("\"request_id\":7") != std::string::npos);
             CHECK(json.find("\"mouth_open\":") != std::string::npos);
+            CHECK(json.find("\"raw_rms\":") != std::string::npos);
         };
         for (const auto& receipt : first) verify_range(receipt);
         for (const auto& receipt : terminal) verify_range(receipt);

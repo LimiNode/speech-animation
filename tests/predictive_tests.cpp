@@ -18,6 +18,59 @@ static void check(bool condition, const char* expression, int line) {
 
 int main() {
     try {
+        const auto english = pronunciation_from_spelling("EEeaOOowyou");
+        const char* english_symbols[] = {"iy", "iy", "uw", "ow", "y", "uw"};
+        CHECK(english.size() == 6);
+        for (std::size_t i = 0; i < english.size(); ++i) {
+            CHECK(english[i].symbol == english_symbols[i]);
+            CHECK(english[i].confidence == 0.55F);
+            CHECK(english[i].duration_weight == (i == 4 ? 0.65F : 1.25F));
+        }
+        const auto english_visemes = PronunciationVisemeMapper::map_sequence(english);
+        CHECK(english_visemes[0].estimate.value == Viseme::I);
+        CHECK(english_visemes[2].estimate.value == Viseme::U);
+        CHECK(english_visemes[3].estimate.value == Viseme::O);
+        CHECK(english_visemes[4].estimate.value == Viseme::Neutral);
+
+        const auto separators = pronunciation_from_spelling("... A  ,!? \r\nB\tC");
+        CHECK(separators.size() == 5);
+        CHECK(separators[0].symbol == "a");
+        CHECK(separators[1].symbol == "pau" && separators[1].duration_weight == 0.8F);
+        CHECK(separators[2].symbol == "b");
+        CHECK(separators[3].symbol == "sp" && separators[3].duration_weight == 0.35F);
+        CHECK(separators[4].symbol == "c");
+        CHECK(PronunciationVisemeMapper::map(separators[1]).separator == PronunciationBreak::Phrase);
+        CHECK(PronunciationVisemeMapper::map(separators[3]).separator == PronunciationBreak::Word);
+
+        // Uppercase Cyrillic bilabials, labiodentals, signs, yo and the glide.
+        const auto russian = pronunciation_from_spelling(
+            "\xD0\x91\xD0\x92\xD0\x9C\xD0\x9F\xD0\xA4\xD0\xAA\xD0\xAC\xD0\x81\xD0\x99");
+        const char* russian_symbols[] = {"b", "v", "m", "p", "f", "\xD1\x91", "\xD0\xB9"};
+        const Viseme russian_values[] = {Viseme::Closed, Viseme::FV, Viseme::Closed,
+            Viseme::Closed, Viseme::FV, Viseme::O, Viseme::Neutral};
+        CHECK(russian.size() == 7);
+        for (std::size_t i = 0; i < russian.size(); ++i) {
+            CHECK(russian[i].symbol == russian_symbols[i]);
+            CHECK(russian[i].confidence == 0.65F);
+            const auto mapped_unit = PronunciationVisemeMapper::map(russian[i]);
+            CHECK(mapped_unit.estimate.value == russian_values[i]);
+            CHECK(mapped_unit.estimate.evidence == AnimationEvidence::PredictedPronunciation);
+            CHECK(mapped_unit.estimate.confidence < 1.0F);
+            CHECK(russian[i].duration_weight == (i == 5 ? 1.3F : 0.7F));
+        }
+        CHECK(pronunciation_from_spelling("").empty());
+        CHECK(pronunciation_from_spelling("123_\xD0").empty());
+        CHECK(pronunciation_from_spelling("abc", 2).empty()); // Never a partial sequence.
+        CHECK(pronunciation_from_spelling("a!!!", 2).size() == 2);
+        CHECK(pronunciation_from_spelling("a\xD1\x8C", 1).size() == 1); // Ignored sign at capacity.
+        bool zero_capacity_rejected = false;
+        try {
+            (void)pronunciation_from_spelling("a", 0);
+        } catch (const std::invalid_argument&) {
+            zero_capacity_rejected = true;
+        }
+        CHECK(zero_capacity_rejected);
+
         const auto mapped = PronunciationVisemeMapper::map_sequence({
             {"p", 1.0F, 1.0F}, {"a", 0.9F, 2.0F}, {"f", 0.8F, 1.0F},
             {"unsupported", 1.0F, 1.0F},

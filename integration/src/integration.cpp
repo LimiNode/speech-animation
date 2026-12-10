@@ -56,6 +56,7 @@ std::string SpeechAnimationReceipt::to_json() const {
          << ",\"sample_rate\":" << sample_rate
          << ",\"activity\":\"" << activity_name(activity) << '"'
          << ",\"mouth_open\":" << mouth_open
+         << ",\"raw_rms\":" << raw_rms
          << ",\"terminal\":" << (terminal ? "true" : "false")
          << ",\"terminal_state\":\"" << state_name(terminal_state) << '"'
          << ",\"terminal_fade_sample_count\":" << terminal_fade_sample_count << '}';
