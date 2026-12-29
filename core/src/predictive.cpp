@@ -273,23 +273,25 @@ void OnlinePredictiveVisemePlanner::begin(
     // Commit only after every input has passed validation. A rejected begin
     // therefore leaves the planner Idle and reusable.
     segments_ = std::move(planned);
-    // A homogeneous spelling such as "иии" may be synthesized as one long
-    // vowel or several separated ones. Do not spend its letters as durations.
+    // A homogeneous spelling such as "iii" or "I ... I" can be synthesized
+    // as one long vowel or several separated ones. Separators do not supply
+    // another articulation; use the acoustic gate to detect the actual pauses.
     repeated_vowel_.reset();
-    auto first = std::find_if(segments_.begin(), segments_.end(), [](const Segment& segment) {
-        return segment.separator == PronunciationBreak::None;
-    });
-    auto last = std::find_if(segments_.rbegin(), segments_.rend(), [](const Segment& segment) {
-        return segment.separator == PronunciationBreak::None;
-    }).base();
-    if (first != segments_.end() && last - first >= 2 && is_vowel(first->estimate.value) &&
-        std::all_of(first, last, [&](const Segment& segment) {
-            return segment.separator == PronunciationBreak::None &&
-                   segment.estimate.value == first->estimate.value;
-        })) {
-        repeated_vowel_ = first->estimate;
-        for (auto unit = first; unit != last; ++unit)
-            repeated_vowel_->confidence = std::min(repeated_vowel_->confidence, unit->estimate.confidence);
+    std::optional<VisemeEstimate> homogeneous;
+    std::size_t spoken_units = 0;
+    for (const auto& segment : segments_) {
+        if (segment.separator != PronunciationBreak::None) continue;
+        const auto& estimate = segment.estimate;
+        if (!is_vowel(estimate.value) || (homogeneous && estimate.value != homogeneous->value)) {
+            homogeneous.reset();
+            break;
+        }
+        if (!homogeneous) homogeneous = estimate;
+        homogeneous->confidence = std::min(homogeneous->confidence, estimate.confidence);
+        ++spoken_units;
+    }
+    if (spoken_units >= 2) {
+        repeated_vowel_ = homogeneous;
     }
     utterance_id_ = utterance_id;
     sample_rate_ = sample_rate;

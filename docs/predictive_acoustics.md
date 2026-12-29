@@ -13,14 +13,15 @@ remains available; mixing modes within an utterance is rejected.
 The result is at most one immutable cue for the observed hop. Text determines
 which shape is expected. The waveform changes only its timing:
 
-- A sequence of at least two adjacent copies of the same vowel, with only
-  optional outer separators (for example `иии` or `ууу!`), is a homogeneous
-  pronunciation hint. It may be one sustained sound or several separate ones.
+- A sequence of at least two spoken units of the same vowel, with optional
+  separators anywhere (for example `иии`, `ууу!`, or `и ... и`), is a
+  homogeneous pronunciation hint. It may be one sustained sound or several
+  separate ones; the separators are not acoustic evidence.
   Each new active rise must persist for 20 ms before a cue is published; silence
   and envelope falls emit nothing. The same vowel may return after a real pause.
-  This does not resurrect final vowels in ordinary words or skip a consonant,
-  internal word separator, or change of vowel. The lowest provider confidence
-  across the repeated units is retained. It is not phoneme recognition.
+  Ordinary words with consonants or a mixture of vowels still use the
+  general scheduler. The lowest provider confidence across the repeated
+  units is retained. This is not phoneme recognition.
 - Silence emits no cue and does not spend pronunciation time. A valley at
   least 20 dB below the recent speech peak for 30 ms also suspends text
   progression, even if the absolute activity gate remains open. The peak

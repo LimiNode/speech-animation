@@ -1,5 +1,6 @@
 #include <speech_animation/predictive.hpp>
 #include <speech_animation/analyzer.hpp>
+#include <speech_animation/spelling.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -241,14 +242,52 @@ static void test_repeated_vowels_reacquire_without_filling_pauses() {
         try { (void)planner.observe_acoustic_hop(5, hop, hop, SpeechActivity::Active, 0.08F); }
         catch (const std::logic_error&) { rejected = true; }
         CHECK(rejected);
-        // An internal separator or a different vowel is ordinary pronunciation,
-        // not permission to repeat a completed homogeneous sound.
-        for (auto mixed : {PronunciationVisemeMapper::map_sequence({{"i"}, {"sp"}, {"i"}}),
-                           PronunciationVisemeMapper::map_sequence({{"i"}, {"u"}, {"i"}})}) {
+        // The break is not a vowel; a different spoken shape still prevents
+        // the homogeneous-vowel path from swallowing real articulations.
+        for (const char* middle : {"u", "b", "r"}) {
+            auto mixed = PronunciationVisemeMapper::map_sequence({{"i"}, {"sp"}, {middle}, {"i"}});
             planner.reset();
             planner.begin(6, rate, 0, mixed);
             CHECK(planner.observe_acoustic_hop(6, 0, hop, SpeechActivity::Active, 0.08F).has_value());
+            bool saw_middle = false;
+            for (unsigned ms = 10; ms < 300; ms += 10) {
+                const auto cue = planner.observe_acoustic_hop(
+                    6, ms * 24, hop, SpeechActivity::Active, 0.08F);
+                saw_middle |= cue && cue->estimate.value == mixed[2].estimate.value;
+            }
+            CHECK(saw_middle);
         }
+    }
+}
+
+static void test_homogeneous_spelling_across_breaks() {
+    constexpr unsigned rate = 48000, hop = 480;
+    struct Example {
+        const char* text;
+        Viseme vowel;
+        unsigned islands;
+    };
+    for (const auto& example : {Example{"I ... I.", Viseme::I, 2},
+                                Example{"U ... U.", Viseme::U, 2},
+                                Example{"Aaaa. Aaaa. Aaaa.", Viseme::A, 3}}) {
+        auto units = pronunciation_from_spelling(example.text);
+        OnlinePredictiveVisemePlanner planner({3600, 32});
+        planner.begin(7, rate, 0, PronunciationVisemeMapper::map_sequence(units));
+        for (unsigned ms = 0; ms < example.islands * 500; ms += 10) {
+            const auto part = ms % 500;
+            const bool spoken = part >= 100 && part < 400;
+            const bool isolated_impulse = part == 450;
+            const auto cue = planner.observe_acoustic_hop(
+                7, ms * 48, hop,
+                spoken || isolated_impulse ? SpeechActivity::Active : SpeechActivity::Silence,
+                spoken ? 0.08F : isolated_impulse ? 0.20F : 0.0F);
+            CHECK(bool(cue) == (spoken && part >= 110));
+            if (cue) {
+                check_cue(*cue, ms * 48, hop, example.vowel);
+                CHECK(cue->estimate.confidence == 0.55F);
+            }
+        }
+        CHECK(planner.complete(7).empty());
     }
 }
 
@@ -263,7 +302,8 @@ static void test_acoustic_partition_invariance() {
         SpeechAnimationAnalyzer analyzer;
         OnlinePredictiveVisemePlanner planner({1800, 8});
         planner.begin(1, rate, 0, repeating
-            ? PronunciationVisemeMapper::map_sequence({{"i"}, {"i"}, {"i"}}) : sequence());
+            ? PronunciationVisemeMapper::map_sequence(pronunciation_from_spelling("I ... I."))
+            : sequence());
         std::vector<PredictedVisemeCue> result;
         const auto accept = [&](const std::vector<SpeechAnimationSpan>& spans) {
             for (const auto& hop : spans) {
@@ -347,6 +387,7 @@ int main() {
         test_acoustic_hops();
         test_final_vowel_sustain();
         test_repeated_vowels_reacquire_without_filling_pauses();
+        test_homogeneous_spelling_across_breaks();
         test_acoustic_partition_invariance();
         test_phrase_breaks_and_tempo();
         const OnlinePredictiveVisemePolicy policy{120, 16};
