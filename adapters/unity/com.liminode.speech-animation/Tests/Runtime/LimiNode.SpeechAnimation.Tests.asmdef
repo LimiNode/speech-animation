@@ -1,0 +1,5 @@
+{
+  "name": "LimiNode.SpeechAnimation.Tests",
+  "references": ["LimiNode.SpeechAnimation"],
+  "optionalUnityReferences": ["TestAssemblies"]
+}
