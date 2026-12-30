@@ -48,6 +48,9 @@ struct SpeechAnimationSpan {
 
     // Audio-reactive state exposed alongside the canonical fields above.
     SpeechActivity activity = SpeechActivity::Silence;
+
+    // RMS of this exact PCM range after sanitization, before gain or gating.
+    float raw_rms = 0.0F;
 };
 
 // Generic normalized float PCM input. The buffer is borrowed for feed().

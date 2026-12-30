@@ -45,6 +45,13 @@ request ID, input range, output range, sample rate, activity, mouth opening, and
 terminal/fade markers. A bridge can write these records as JSONL without making
 the generic core aware of its own callback or request types.
 
+For acoustic timing, the C++ audio receipt also carries the raw RMS for the
+same sample interval. Pass that scalar and activity (including silent hops)
+to the online planner on the consumer side. No PCM replay, extra buffering,
+or new JSON field is needed. A terminal fade is presentation-only and must
+not advance the planner. Rebuild C++ consumers after updating the library;
+the in-memory struct layouts have changed.
+
 `PlaybackCursorSnapshot` is deliberately supplied by the playback sink. A
 WinMM/WaveOut adapter may populate it from `waveOutGetPosition(TIME_SAMPLES)`;
 the generic library does not depend on WinMM or any other audio API.

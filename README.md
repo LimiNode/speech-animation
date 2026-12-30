@@ -8,6 +8,28 @@ public spans are emitted on a fixed sample-clock hop (10 ms by default). It
 does not import or know about Qwen, PocketTTS, xVibe, Unity, Godot, VRM, or
 Live2D.
 
+## Unity 6
+
+The [Unity Package Manager adapter](adapters/unity/com.liminode.speech-animation/README.md)
+plays recorded clips and live streams against the audio sample cursor. In
+**Package Manager → Install package from git URL**, replace `<commit>` with
+the full SHA of a revision containing the package:
+
+```text
+https://github.com/LimiNode/speech-animation.git?path=/adapters/unity/com.liminode.speech-animation#<commit>
+```
+
+Import **Recorded Playback** for a generated tone and a mouth-open indicator.
+To animate an avatar, supply an AudioClip with its matching schema v1 receipt
+or a stream of PCM and cues. A WAV alone does not produce visemes. Implement
+`ISpeechMouthOutput` or use the optional **VRM 0.x** adapter (UniVRM 0.131.4).
+The base package needs neither a TTS engine nor a native build.
+For Inspector playback, disable **Play On Awake** and **Loop**. When
+switching between recorded and live speech on the same avatar, cancel
+the current player first. See the [package guide](adapters/unity/com.liminode.speech-animation/README.md)
+for source ownership, pause limitations and Unity Test Runner setup.
+The CMake CI jobs below exercise the C++ code only.
+
 ## v0 usage
 
 ```cpp
@@ -90,8 +112,8 @@ exposes terminal-fade progress without adding samples to the audio timeline.
 
 `OnlinePredictiveVisemePlanner` is the streaming counterpart to
 `PredictiveVisemePlanner`. It accepts an ordered `PredictedVisemeSpec` sequence
-without a final utterance duration and observes only canonical PCM sample
-ranges:
+without a final utterance duration. Choose one input mode per utterance. With
+sample ranges only, placement uses nominal durations:
 
 ```cpp
 speech_animation::OnlinePredictiveVisemePolicy policy{120};
@@ -112,3 +134,10 @@ and `reset()` is required before another utterance. `reset()` is an
 owner-controlled lifecycle operation; delayed audio callbacks must not call it
 on behalf of an older generation and must use the matching `utterance_id`
 when submitting events instead.
+
+For live speech with analyzer output, submit each fixed hop to
+`planner.observe_acoustic_hop(request_id, span.sample_begin, span.sample_count,
+span.activity, span.raw_rms)` instead of `observe_samples`. Leading silence
+and pauses do not spend the pronunciation sequence; local rises and troughs
+adjust expected vowel timing. The optional result is still a prediction.
+See [acoustic timing and limitations](docs/predictive_acoustics.md).

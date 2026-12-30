@@ -10,6 +10,7 @@ option(SPEECH_ANIMATION_BUILD_RESEARCH "Build experimental audio-reactive resear
 add_library(speech_animation
     core/src/analyzer.cpp
     core/src/predictive.cpp
+    core/src/spelling.cpp
 )
 add_library(speech_animation::speech_animation ALIAS speech_animation)
 

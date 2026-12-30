@@ -1,0 +1,15 @@
+{
+  "name": "com.liminode.speech-animation",
+  "version": "0.1.0-preview.1",
+  "displayName": "LimiNode Speech Animation",
+  "description": "Sample-addressed recorded and streaming speech cue playback.",
+  "unity": "6000.0",
+  "license": "MIT",
+  "dependencies": {
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0"
+  },
+  "samples": [
+    { "displayName": "Recorded Playback", "description": "A generated tone and a mouth-open indicator.", "path": "Samples~/RecordedPlayback" }
+  ]
+}

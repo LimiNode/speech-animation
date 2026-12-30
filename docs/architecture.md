@@ -21,6 +21,23 @@ complete run is therefore invariant under one large chunk, fixed-size chunks,
 irregular chunks, and one-sample chunks; hop boundaries never move with input
 chunk boundaries.
 
+Activity is checked against the original PCM level before adaptive gain.
+A causal 3 ms power average opens the gate above `activity_floor_rms`
+(default 0.002 of full scale, about -54 dBFS) and closes it at or below half that
+level. While closed, normalized energy and mouth opening are zero. The short
+detector is independent of the animation release, so a loud word cannot hold
+the mouth open throughout a long pause. A transition inside a hop contributes
+only to that hop's summary; no audio is withheld. Above the gate the normal
+gain and mouth smoothing still apply.
+
+`raw_rms` always reports the linear RMS of the sanitized samples in that
+exact hop, including below the gate and in the final partial hop. It carries
+level evidence for timing hints, not phoneme identity.
+
+This is a level gate, not a speech classifier: speech below the configured
+floor can be missed and sufficiently loud noise can pass. Calibrate the floor
+for atypical input gain, or set it to zero to retain relative-only detection.
+
 `SpeechAnimationSpan::viseme` is empty in v0. Energy and mouth opening carry
 `AudioReactive` semantics and must not be presented as a known phoneme. A
 future pronunciation provider may add `PredictedPronunciation` spans, while a
@@ -69,6 +86,15 @@ those symbols to the small semantic `Viseme` taxonomy. The mapper is
 conservative: unsupported symbols become low-confidence `Neutral`, and no
 audio amplitude is treated as phoneme evidence.
 
+`speech_animation/spelling.hpp` offers `pronunciation_from_spelling()` for
+applications without a phoneme provider. It is the shared low-confidence
+English/Russian approximation used by both live and recorded-input examples:
+ASCII and Cyrillic case folding, a few English letter pairs, approximate
+Cyrillic mouth shapes, and collapsed word/phrase separators. It ignores
+unsupported characters and Cyrillic hard/soft signs; it is not G2P.
+The default 4096-unit bound returns no sequence on overflow, preserving the
+audio-reactive fallback instead of a misleading partial phrase.
+
 ASCII normalization changes only `A`-`Z`; all other bytes, including UTF-8,
 are preserved byte-for-byte. An empty pronunciation symbol is unknown rather
 than silence. Explicit pause markers map to low-confidence `Closed`, while
@@ -82,9 +108,8 @@ canonical sample clock, with `PredictedPronunciation` evidence. The output is
 deterministic for a given pronunciation sequence and duration, independent of
 callback timing or input chunking.
 
-This is intentionally a full-duration vertical slice. Streaming placement
-with an unknown final duration, PCM-driven correction, and acoustic alignment
-remain later stages. A presentation consumer must treat these cues as
+This planner requires the full duration. For unknown duration use the online
+planner below. Neither planner performs forced alignment. A presentation consumer must treat these cues as
 tentative and fall back to the audio-reactive signal when no reliable
 prediction is available.
 
@@ -115,6 +140,8 @@ PCM. If pronunciation ends before audio, the remainder is uncovered for
 audio-reactive fallback; if audio ends first, future pronunciation units are
 dropped rather than stretched into nonexistent samples.
 
-All emitted estimates retain `PredictedPronunciation` evidence. The planner
-does not perform G2P, phoneme parsing, acoustic alignment, PCM correction, or
-playback timing estimation, and it performs no blocking or background work.
+Alternatively feed fixed analyzer hops to `observe_acoustic_hop()` to use
+activity, real pauses and changes in RMS to guide the placement of expected
+vowels. Do not mix modes in one utterance; see [acoustic timing](predictive_acoustics.md).
+Both modes retain `PredictedPronunciation` evidence and perform no G2P,
+forced alignment, blocking, or background work.

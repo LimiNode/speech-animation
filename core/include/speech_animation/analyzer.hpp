@@ -29,6 +29,9 @@ struct AnalyzerConfig {
     float output_hop_ms = 10.0F;
     std::uint32_t output_hop_samples = 0;
 
+    // Absolute RMS needed to open the gate before gain normalization, in
+    // full-scale PCM units. The gate closes at half this level; zero disables it.
+    float activity_floor_rms = 0.002F;
 };
 
 class SpeechAnimationAnalyzer {
@@ -77,12 +80,16 @@ private:
     std::uint64_t current_hop_begin_ = 0;
     std::uint32_t current_hop_count_ = 0;
     double energy_sum_ = 0.0;
+    double raw_power_sum_ = 0.0;
     double mouth_sum_ = 0.0;
     std::uint32_t active_count_ = 0;
 
     float energy_state_ = 0.0F;
     float normalizer_state_ = 0.0F;
     float mouth_state_ = 0.0F;
+    float gate_power_ = 0.0F;
+    float gate_alpha_ = 0.0F;
+    bool gate_open_ = false;
 };
 
 using Analyzer = SpeechAnimationAnalyzer;
