@@ -8,6 +8,23 @@ public spans are emitted on a fixed sample-clock hop (10 ms by default). It
 does not import or know about Qwen, PocketTTS, xVibe, Unity, Godot, VRM, or
 Live2D.
 
+## Unity 6
+
+The [Unity Package Manager adapter](adapters/unity/com.liminode.speech-animation/README.md)
+plays recorded clips and live streams against the audio sample cursor. In
+**Package Manager → Install package from git URL**, replace `<commit>` with
+the full SHA of a revision containing the package:
+
+```text
+https://github.com/LimiNode/speech-animation.git?path=/adapters/unity/com.liminode.speech-animation#<commit>
+```
+
+Import **Recorded Playback** for a generated tone and a mouth-open indicator.
+To animate an avatar, supply an AudioClip with its matching schema v1 receipt
+or a stream of PCM and cues. A WAV alone does not produce visemes. Implement
+`ISpeechMouthOutput` or use the optional **VRM 0.x** adapter (UniVRM 0.131.4).
+The base package needs neither a TTS engine nor a native build.
+
 ## v0 usage
 
 ```cpp

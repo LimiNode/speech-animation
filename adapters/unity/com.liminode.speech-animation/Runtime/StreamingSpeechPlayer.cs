@@ -11,6 +11,7 @@ namespace LimiNode.SpeechAnimation
         private AudioClip clip;
         private ISpeechMouthOutput sink;
         private SpeechAnimationStreamBuffer request;
+        private AudioClip initialClip;
 
         public bool AnimateMouth { get => animateMouth; set => animateMouth = value; }
         public long LastPlayedSample { get; private set; } = -1;
@@ -24,7 +25,8 @@ namespace LimiNode.SpeechAnimation
         {
             Cancel();
             source = GetComponent<AudioSource>();
-            sink = target ?? output;
+            initialClip = source.clip;
+            sink = target ?? (output != null ? output : GetComponent<ISpeechMouthOutput>());
             EndState = null;
             LastPlayedSample = -1;
             PlayedPcmBeforeEnd = false;
@@ -38,6 +40,7 @@ namespace LimiNode.SpeechAnimation
             if (end == "cancelled" || end == "error") { Finish(end); return; }
             if (clip == null)
             {
+                if (source.isPlaying || source.clip != initialClip) { Finish("error"); return; }
                 if (!request.HasPcm)
                 {
                     if (end == "completed") Finish(end);
@@ -54,9 +57,10 @@ namespace LimiNode.SpeechAnimation
                 source.Play();
                 return;
             }
+            if (source.clip != clip) { Finish("error"); return; }
             int cursor = source.timeSamples;
             if (request.ShouldStop(cursor)) { Finish("completed"); return; }
-            if (!source.isPlaying || source.clip != clip) { Finish("error"); return; }
+            if (!source.isPlaying) { Finish("error"); return; }
             long media = request.MediaSampleAt(cursor);
             if (media >= 0 && cursor > 0)
             {
@@ -72,7 +76,9 @@ namespace LimiNode.SpeechAnimation
 
         private void Finish(string end)
         {
+            if (request == null) return;
             request = null;
+            initialClip = null;
             EndState = end;
             if (clip != null)
             {
@@ -80,7 +86,9 @@ namespace LimiNode.SpeechAnimation
                 Destroy(clip);
                 clip = null;
             }
-            sink?.ResetMouth();
+            var released = sink;
+            sink = null;
+            released?.ResetMouth();
         }
     }
 }

@@ -14,6 +14,13 @@ channels, length and PCM digest. Predictions require the matching signed
 16-bit little-endian PCM SHA-256. Use an uncompressed import whose samples
 match the receipt. A WAV alone does not generate visemes.
 
+An explicit `Play` or `Cancel` call wins over the one-shot Inspector
+auto-start, even when `Play` rejects its arguments. `Cancel` and natural
+completion reset the currently owned mouth once and release it; an idle player
+does not write to the mouth or stop another component's `AudioSource`. Set
+`AnimateMouth` to false to send zero opening and a null prediction to custom
+outputs.
+
 **Streaming:** on Unity's main thread call `StreamingSpeechPlayer.Begin()`.
 Feed the returned buffer from one producer with `TryAccept(record)` in
 request order: begin, PCM / audio_span / optional viseme, terminal_fade and
@@ -22,7 +29,10 @@ Records must not be mutated after submission. A rejected record is not a
 valid continuation: cancel on the main thread. The audio thread reads PCM;
 presentation maps the actual playback cursor to media samples. Underrun
 silence does not advance that clock. Completed audio drains; cancel clears
-the mouth. No network or process protocol is part of the player.
+the mouth. After `terminal_fade`, the stream is sealed and later PCM is
+rejected. The fade duration is a presentation cue only; it does not add
+samples or silence to the PCM timeline. No network or process protocol is part
+of the player.
 
 Both components accept a `SpeechMouthOutput` implementation. The optional
 `LimiNode.SpeechAnimation.VRM0` assembly enables VRM 0.x mapping when the

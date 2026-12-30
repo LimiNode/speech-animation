@@ -7,9 +7,12 @@ namespace LimiNode.SpeechAnimation
 public sealed class SpeechAnimationStreamBuffer
 {
     private const int PositionHistory = 1 << 17;
-    private readonly float[] pcm;
-    private readonly Cue[] cues;
-    private readonly SpeechAnimationStreamRecord[] predictions;
+    private const int PageSamples = 4096;
+    private readonly int pcmCapacity;
+    private readonly int cueCapacity;
+    private readonly float[][] pcm;
+    private Cue[] cues;
+    private SpeechAnimationStreamRecord[] predictions;
     private readonly long[] outputPositions = new long[PositionHistory];
     private long request;
     private int sampleRate;
@@ -27,10 +30,11 @@ public sealed class SpeechAnimationStreamBuffer
     public SpeechAnimationStreamBuffer(int pcmCapacity = 1440000, int cueCapacity = 65536)
     {
         if (pcmCapacity <= 0 || cueCapacity <= 0) throw new ArgumentOutOfRangeException();
-        pcm = new float[pcmCapacity];
-        cues = new Cue[cueCapacity];
-        // Acoustic scheduling can publish one prediction per analysis hop.
-        predictions = new SpeechAnimationStreamRecord[cueCapacity];
+        this.pcmCapacity = pcmCapacity;
+        this.cueCapacity = cueCapacity;
+        pcm = new float[1 + (pcmCapacity - 1) / PageSamples][];
+        cues = new Cue[Math.Min(cueCapacity, 256)];
+        predictions = new SpeechAnimationStreamRecord[cues.Length];
     }
 
     public int SampleRate => Volatile.Read(ref sampleRate);
@@ -89,18 +93,26 @@ public sealed class SpeechAnimationStreamBuffer
     {
         int count = record.sample_count;
         byte[] bytes = record.PcmBytes;
-        if (record.sample_rate != sampleRate || record.first_sample != pcmWritten ||
-            count <= 0 || count > pcm.Length - (pcmWritten - Volatile.Read(ref pcmRead)) ||
+        if (hasFade || record.sample_rate != sampleRate || record.first_sample != pcmWritten ||
+            count <= 0 || count > pcmCapacity - (pcmWritten - Volatile.Read(ref pcmRead)) ||
             count > int.MaxValue - pcmWritten || bytes == null || bytes.Length != count * 2L)
             return false;
 
-        int slot = pcmWritten % pcm.Length;
-        for (int i = 0; i < count; i++)
+        // Only the producer allocates. A page is never moved, shared with
+        // another request or recycled while an audio callback can read it.
+        int slot = pcmWritten % pcmCapacity;
+        for (int i = 0; i < count;)
         {
-            short value = unchecked((short)(bytes[2 * i] | (bytes[2 * i + 1] << 8)));
-            pcm[slot] = value / 32768f;
-            if (++slot == pcm.Length)
-                slot = 0;
+            int page = slot / PageSamples;
+            int offset = slot % PageSamples;
+            var samples = pcm[page] ??= new float[Math.Min(PageSamples, pcmCapacity - page * PageSamples)];
+            int length = Math.Min(samples.Length - offset, count - i);
+            for (int j = 0; j < length; j++, i++)
+            {
+                short value = unchecked((short)(bytes[2 * i] | (bytes[2 * i + 1] << 8)));
+                samples[offset + j] = value / 32768f;
+            }
+            slot = (slot + length) % pcmCapacity;
         }
         Volatile.Write(ref pcmWritten, pcmWritten + count);
         return true;
@@ -111,11 +123,14 @@ public sealed class SpeechAnimationStreamBuffer
         if (hasFade || record.terminal || record.sample_rate != sampleRate ||
             record.output_first_sample != nextCueSample || record.input_first_sample != nextCueSample ||
             record.output_sample_count <= 0 || record.input_sample_count != record.output_sample_count ||
-            record.output_sample_count > int.MaxValue - nextCueSample || cueCount == cues.Length ||
+            record.output_sample_count > int.MaxValue - nextCueSample || cueCount == cueCapacity ||
             float.IsNaN(record.mouth_open) || record.mouth_open < 0 || record.mouth_open > 1 ||
             (record.activity != "silence" && record.activity != "active"))
             return false;
 
+        // Append-only arrays: publish any resized copy before the count.
+        if (cueCount == cues.Length)
+            Array.Resize(ref cues, Math.Min(cueCapacity, cueCount * 2));
         int first = nextCueSample;
         nextCueSample += record.output_sample_count;
         cues[cueCount] = new Cue(first, nextCueSample, record.activity == "active" ? record.mouth_open : 0);
@@ -125,10 +140,12 @@ public sealed class SpeechAnimationStreamBuffer
 
     private bool AppendPrediction(SpeechAnimationStreamRecord record)
     {
-        if (hasFade || predictionCount == predictions.Length ||
+        if (hasFade || predictionCount == cueCapacity ||
             !ValidPrediction(record, request, SampleRate, predictionEnd))
             return false;
 
+        if (predictionCount == predictions.Length)
+            Array.Resize(ref predictions, Math.Min(cueCapacity, predictionCount * 2));
         predictionEnd = record.output_first_sample + record.output_sample_count;
         predictions[predictionCount] = record;
         Volatile.Write(ref predictionCount, predictionCount + 1);
@@ -147,10 +164,16 @@ public sealed class SpeechAnimationStreamBuffer
     {
         int first = pcmRead;
         int count = Math.Min(Volatile.Read(ref pcmWritten) - first, data.Length);
-        int slot = first % pcm.Length;
-        int leading = Math.Min(count, pcm.Length - slot);
-        Array.Copy(pcm, slot, data, 0, leading);
-        Array.Copy(pcm, 0, data, leading, count - leading);
+        int slot = first % pcmCapacity;
+        for (int i = 0; i < count;)
+        {
+            var samples = pcm[slot / PageSamples];
+            int offset = slot % PageSamples;
+            int length = Math.Min(samples.Length - offset, count - i);
+            Array.Copy(samples, offset, data, i, length);
+            slot = (slot + length) % pcmCapacity;
+            i += length;
+        }
         Array.Clear(data, count, data.Length - count);
         for (int i = 0; i < data.Length; i++)
         {
@@ -196,8 +219,11 @@ public sealed class SpeechAnimationStreamBuffer
         return 0;
     }
 
-    public SpeechAnimationStreamRecord PredictionAt(long mediaSample) =>
-        CueAt(predictions, Volatile.Read(ref predictionCount), mediaSample);
+    public SpeechAnimationStreamRecord PredictionAt(long mediaSample)
+    {
+        int count = Volatile.Read(ref predictionCount);
+        return CueAt(predictions, count, mediaSample);
+    }
 
     internal static SpeechAnimationStreamRecord CueAt(SpeechAnimationStreamRecord[] records, int count, long sample)
     {
