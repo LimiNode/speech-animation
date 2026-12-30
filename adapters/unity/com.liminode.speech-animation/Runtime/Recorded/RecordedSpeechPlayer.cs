@@ -26,7 +26,14 @@ namespace LimiNode.SpeechAnimation
 
         protected virtual void Start()
         {
-            if (!explicitCommand && receipt != null) Play();
+            if (explicitCommand || receipt == null) return;
+            var audio = GetComponent<AudioSource>();
+            if (audio.resource != null && audio.isPlaying)
+            {
+                Debug.LogWarning("Recorded auto-start skipped: AudioSource is busy. Disable Play On Awake and Loop.", this);
+                return;
+            }
+            Play();
         }
 
         public bool Play()
@@ -43,8 +50,14 @@ namespace LimiNode.SpeechAnimation
                 !TryRead(clipReceipt, clip, out var report))
                 return false;
             source = GetComponent<AudioSource>();
-            if (source.isPlaying && source.clip != playingClip) return false;
+            var previous = source.resource;
+            if (!source.isActiveAndEnabled || (previous != null && previous != playingClip && source.isPlaying))
+                return false;
             Cancel();
+            // ResetMouth can start another clip or transfer this source synchronously.
+            if (playingReport != null || !isActiveAndEnabled || !source.isActiveAndEnabled ||
+                source.resource != previous || (previous != null && source.isPlaying)) return false;
+            source.loop = false;
             source.clip = clip;
             receipt = clipReceipt;
             mouth = CreateOutput();
@@ -61,7 +74,8 @@ namespace LimiNode.SpeechAnimation
                 return false;
             receipt = clipReceipt;
             playingReport = report;
-            ClearMouth();
+            ClearPose();
+            mouth?.ResetMouth();
             return true;
         }
 
@@ -84,10 +98,13 @@ namespace LimiNode.SpeechAnimation
 
         private void Release()
         {
+            // Detach before calling user code. A nested Play owns its own output.
+            var released = source != null && playingClip != null && source.clip == playingClip ? mouth : null;
             playingClip = null;
             playingReport = null;
-            ClearMouth();
             mouth = null;
+            ClearPose();
+            released?.ResetMouth();
         }
 
         protected virtual void OnDisable() => Cancel();
@@ -101,18 +118,24 @@ namespace LimiNode.SpeechAnimation
                 Release();
         }
 
-        private void ClearMouth()
+        private void ClearPose()
         {
             MouthOpen = RawRms = 0;
             CurrentPrediction = null;
-            mouth?.ResetMouth();
         }
 
         public void PresentAt(int sample)
         {
-            if (playingReport == null || playingClip == null || sample < 0 || sample >= playingClip.samples)
+            if (playingReport == null) return;
+            if (playingClip == null || source.clip != playingClip)
             {
-                ClearMouth();
+                Release();
+                return;
+            }
+            if (sample < 0 || sample >= playingClip.samples)
+            {
+                ClearPose();
+                mouth?.ResetMouth();
                 return;
             }
             var cue = SpeechAnimationStreamBuffer.CueAt(

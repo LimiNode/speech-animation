@@ -22,14 +22,21 @@ namespace LimiNode.SpeechAnimation.Tests
             Prediction = prediction;
         }
 
+        public int ResetCount { get; private set; }
+        public Action OnNextReset { get; set; }
+
         public override void ResetMouth()
         {
+            ++ResetCount;
             Open = 0;
             Prediction = null;
+            var callback = OnNextReset;
+            OnNextReset = null;
+            callback?.Invoke();
         }
     }
 
-    // Run in Play Mode. No avatar, audio device observations, external assets or process required.
+    // Run in Play Mode with Unity audio enabled. No avatar, external assets or process required.
     public sealed class PlaybackOwnershipTests
     {
         private const int Rate = 24000;
@@ -191,6 +198,361 @@ namespace LimiNode.SpeechAnimation.Tests
             Assert.That(data, Is.EqualTo(new[] { 0.5f, 0f }));
             Assert.That(buffer.ShouldStop(0), Is.False);
             Assert.That(buffer.ShouldStop(1), Is.True);
+        }
+
+        [UnityTest]
+        public IEnumerator LiveConflictBeforePcmLeavesTheNextPoseAlone()
+        {
+            var source = go.GetComponent<AudioSource>();
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            Assert.That(source.clip, Is.Null);
+            live.Begin(output);
+
+            // The new owner installs its clip and presents before Live.LateUpdate.
+            // No audio device or frame ordering between two real players is needed.
+            source.clip = clip;
+            output.Apply(0.5f, null, 0, Rate);
+            int resets = output.ResetCount;
+            yield return null;
+            yield return null;
+
+            Assert.That(live.EndState, Is.EqualTo("error"));
+            Assert.That(source.clip, Is.SameAs(clip));
+            Assert.That(output.ResetCount, Is.EqualTo(resets), "Rejected stream reset the new pose.");
+            Assert.That(output.Open, Is.EqualTo(0.5f));
+        }
+
+        [Test]
+        public void RecordedCancelAndDisableReleaseExactlyOnce()
+        {
+            var player = go.AddComponent<RecordedSpeechPlayer>();
+            Assert.That(player.Play(clip, receipt), Is.True);
+            player.PresentAt(0);
+            int before = output.ResetCount;
+            player.Cancel();
+            Assert.That(output.ResetCount, Is.EqualTo(before + 1));
+            output.Apply(0.5f, null, 0, Rate);
+            player.Cancel();
+            player.enabled = false;
+            Assert.That(output.ResetCount, Is.EqualTo(before + 1));
+            Assert.That(output.Open, Is.EqualTo(0.5f));
+        }
+
+        [Test]
+        public void RecordedPlayAcceptedInsideResetKeepsItsOutput()
+        {
+            var player = go.AddComponent<RecordedSpeechPlayer>();
+            Assert.That(player.Play(clip, receipt), Is.True);
+            player.PresentAt(0);
+            bool called = false;
+            bool accepted = false;
+            output.OnNextReset = () =>
+            {
+                called = true;
+                accepted = player.Play(clip, receipt);
+            };
+            player.Cancel();
+            Assert.That(called, Is.True);
+            // A documented rejection of reentrant Play is also a valid contract.
+            if (!accepted)
+            {
+                Assert.That(output.Open, Is.Zero);
+                Assert.That(player.Play(clip, receipt), Is.True, "Ordinary retry should still work.");
+            }
+            player.PresentAt(0);
+            Assert.That(player.MouthOpen, Is.EqualTo(0.75f));
+            Assert.That(output.Open, Is.EqualTo(0.75f), "Outer Release discarded the new output.");
+        }
+
+        [TestCase(4095, 24000)]
+        [TestCase(4096, 24000)]
+        [TestCase(4097, 24000)]
+        [TestCase(4097, 48000)]
+        [TestCase(8195, 48000)]
+        public void PagedPcmWrapUnderrunAndResumePreserveSamples(int capacity, int rate)
+        {
+            var buffer = new SpeechAnimationStreamBuffer(capacity, 4);
+            Assert.That(buffer.TryAccept(new SpeechAnimationStreamRecord {
+                kind = "begin", request_id = 1, schema_version = 1, sample_rate = rate, channels = 1
+            }), Is.True);
+
+            int written = 0, consumed = 0, cursor = 0;
+            short Sample(int index) => unchecked((short)(index * 7919 + 1033));
+            void Push(int count)
+            {
+                var bytes = new byte[count * 2];
+                for (int i = 0; i < count; ++i)
+                {
+                    short value = Sample(written + i);
+                    bytes[2 * i] = unchecked((byte)value);
+                    bytes[2 * i + 1] = unchecked((byte)(value >> 8));
+                }
+                Assert.That(buffer.TryAccept(new SpeechAnimationStreamRecord {
+                    kind = "pcm", request_id = 1, sample_rate = rate,
+                    first_sample = written, sample_count = count, PcmBytes = bytes
+                }), Is.True);
+                written += count;
+            }
+
+            void Pull(int count)
+            {
+                var data = new float[count];
+                Array.Fill(data, float.NaN);
+                buffer.ReadPcm(data);
+                for (int i = 0; i < count; ++i)
+                {
+                    int media = consumed < written ? consumed++ : -1;
+                    float expected = media < 0 ? 0f : Sample(media) / 32768f;
+                    long actualMedia = buffer.MediaSampleAt(cursor);
+                    if (data[i] != expected || actualMedia != media)
+                        Assert.Fail($"Output {cursor}: expected {expected} at {media}, got {data[i]} at {actualMedia}.");
+                    ++cursor;
+                }
+            }
+
+            Push(capacity - 1);
+            Pull(capacity - 2); // Keep one unread sample.
+            Push(capacity - 1); // Fill the last slot and wrap, exactly filling the ring.
+            Pull(capacity + 2); // Two zeros with no media position.
+            Push(3);            // Cross the end again after the underrun.
+            Pull(3);
+            Assert.That(consumed, Is.EqualTo(written));
+            Assert.That(buffer.PcmSampleCount, Is.EqualTo(written));
+        }
+
+        private RecordedSpeechPlayer InspectorPlayer(bool playOnAwake)
+        {
+            go.SetActive(false);
+            var source = go.GetComponent<AudioSource>();
+            source.clip = clip;
+            source.playOnAwake = playOnAwake;
+            source.loop = true;
+            var player = go.AddComponent<RecordedSpeechPlayer>();
+            JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(new ReceiptBinding { receipt = receipt }), player);
+            return player;
+        }
+
+        [Serializable]
+        private class ReceiptBinding
+        {
+            public TextAsset receipt;
+        }
+
+        [UnityTest]
+        public IEnumerator InspectorStartsOnceAndCompletesWithoutLooping()
+        {
+            var player = InspectorPlayer(false);
+            go.SetActive(true);
+            yield return null;
+            yield return null;
+            var source = go.GetComponent<AudioSource>();
+            Assert.That(source.loop, Is.False);
+            Assert.That(source.isPlaying, Is.True);
+            player.PresentAt(0);
+            Assert.That(output.Open, Is.EqualTo(0.75f));
+            float deadline = Time.realtimeSinceStartup + 4;
+            while (source.isPlaying && Time.realtimeSinceStartup < deadline) yield return null;
+            yield return null;
+            Assert.That(source.isPlaying, Is.False);
+            Assert.That(output.ResetCount, Is.EqualTo(1));
+            player.enabled = false;
+            player.enabled = true;
+            yield return null;
+            Assert.That(output.ResetCount, Is.EqualTo(1));
+            Assert.That(source.isPlaying, Is.False);
+        }
+
+        [UnityTest]
+        public IEnumerator PlayOnAwakeConflictWarnsAndLeavesAudioAlone()
+        {
+            var player = InspectorPlayer(true);
+            var source = go.GetComponent<AudioSource>();
+            LogAssert.Expect(LogType.Warning, "Recorded auto-start skipped: AudioSource is busy. Disable Play On Awake and Loop.");
+            go.SetActive(true);
+            yield return null;
+            yield return null;
+            Assert.That(source.isPlaying, Is.True);
+            Assert.That(source.loop, Is.True);
+            player.Cancel();
+            Assert.That(source.isPlaying, Is.True);
+            Assert.That(output.ResetCount, Is.Zero);
+        }
+
+        [Test]
+        public void BusySourceRejectsLiveWithoutTakingOwnership()
+        {
+            var source = go.GetComponent<AudioSource>();
+            source.clip = clip;
+            source.Play();
+            Assert.That(source.isPlaying, Is.True);
+            output.Apply(0.5f, null, 0, Rate);
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            live.Begin(output);
+            live.Cancel();
+            Assert.That(live.EndState, Is.EqualTo("error"));
+            Assert.That(source.isPlaying, Is.True);
+            Assert.That(source.clip, Is.SameAs(clip));
+            Assert.That(output.Open, Is.EqualTo(0.5f));
+            Assert.That(output.ResetCount, Is.Zero);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LossBeforeFirstPcmSurvivesCancelOrDisable(bool disable)
+        {
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            live.Begin(output);
+            go.GetComponent<AudioSource>().clip = clip;
+            output.Apply(0.5f, null, 0, Rate);
+            if (disable) live.enabled = false;
+            else live.Cancel();
+            Assert.That(output.ResetCount, Is.Zero);
+            Assert.That(output.Open, Is.EqualTo(0.5f));
+        }
+
+        [Test]
+        public void ReplacementCannotOverwriteAPlayFromReset()
+        {
+            var player = go.AddComponent<RecordedSpeechPlayer>();
+            Assert.That(player.Play(clip, receipt), Is.True);
+            var nested = AudioClip.Create("Nested", Rate, 1, Rate, false);
+            try
+            {
+                output.OnNextReset = () => Assert.That(player.Play(nested, receipt), Is.True);
+                Assert.That(player.Play(clip, receipt), Is.False);
+                Assert.That(go.GetComponent<AudioSource>().clip, Is.SameAs(nested));
+                player.PresentAt(0);
+                Assert.That(output.Open, Is.EqualTo(0.75f));
+            }
+            finally
+            {
+                player.Cancel();
+                Object.DestroyImmediate(nested);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ExternalPauseAcrossAFrameReleasesRecorded()
+        {
+            var source = go.GetComponent<AudioSource>();
+            var player = go.AddComponent<RecordedSpeechPlayer>();
+            Assert.That(player.Play(clip, receipt), Is.True);
+            source.Pause();
+            yield return null;
+            yield return null;
+            Assert.That(output.ResetCount, Is.EqualTo(1));
+            output.Apply(0.5f, null, 0, Rate);
+            source.UnPause();
+            yield return null;
+            player.PresentAt(0);
+            player.Cancel();
+            Assert.That(source.isPlaying, Is.True);
+            Assert.That(output.Open, Is.EqualTo(0.5f));
+            Assert.That(output.ResetCount, Is.EqualTo(1));
+        }
+
+        private SpeechAnimationStreamBuffer StartLive(StreamingSpeechPlayer live)
+        {
+            var buffer = live.Begin(output);
+            Assert.That(buffer.TryAccept(new SpeechAnimationStreamRecord {
+                kind = "begin", request_id = 1, schema_version = 1, sample_rate = Rate, channels = 1
+            }), Is.True);
+            Assert.That(buffer.TryAccept(new SpeechAnimationStreamRecord {
+                kind = "pcm", request_id = 1, sample_rate = Rate, sample_count = Rate, PcmBytes = new byte[2 * Rate]
+            }), Is.True);
+            Assert.That(buffer.TryAccept(Span(Rate, Rate)), Is.True);
+            Assert.That(buffer.TryAccept(new SpeechAnimationStreamRecord {
+                kind = "viseme", request_id = 1, sample_rate = Rate, output_sample_count = Rate,
+                confidence = 1, viseme = "U", evidence = "predicted_pronunciation"
+            }), Is.True);
+            return buffer;
+        }
+
+        [UnityTest]
+        public IEnumerator LiveMuteAndExternalPauseReleaseOnlyOwnedOutput()
+        {
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            var source = go.GetComponent<AudioSource>();
+            StartLive(live);
+            float deadline = Time.realtimeSinceStartup + 4;
+            while (output.Prediction == null && Time.realtimeSinceStartup < deadline) yield return null;
+            Assert.That(output.Prediction?.viseme, Is.EqualTo("U"));
+            live.AnimateMouth = false;
+            yield return null;
+            yield return null;
+            Assert.That(output.Prediction, Is.Null);
+            Assert.That(output.Open, Is.Zero);
+            source.Pause();
+            yield return null;
+            yield return null;
+            Assert.That(live.EndState, Is.EqualTo("error"));
+            Assert.That(source.clip, Is.Null);
+            source.UnPause();
+            Assert.That(source.isPlaying, Is.False);
+            live.Cancel();
+            Assert.That(output.ResetCount, Is.EqualTo(1));
+        }
+
+        [UnityTest]
+        public IEnumerator RecordedAndLiveHandOverInBothOrders()
+        {
+            var recorded = go.AddComponent<RecordedSpeechPlayer>();
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            var source = go.GetComponent<AudioSource>();
+            // Invoke just the requested tick: SendMessage would run both on this GameObject.
+            void Tick(MonoBehaviour owner) => owner.GetType().GetMethod("LateUpdate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .Invoke(owner, null);
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                void PresentBoth()
+                {
+                    if (pass == 0) { Tick(recorded); Tick(live); }
+                    else { Tick(live); Tick(recorded); }
+                }
+                Assert.That(recorded.Play(clip, receipt), Is.True);
+                recorded.PresentAt(0);
+                Assert.That(output.Open, Is.EqualTo(0.75f));
+                recorded.Cancel();
+                var old = StartLive(live);
+                float deadline = Time.realtimeSinceStartup + 4;
+                while (output.Prediction == null && Time.realtimeSinceStartup < deadline) yield return null;
+                PresentBoth();
+                Assert.That(output.Prediction?.viseme, Is.EqualTo("U"));
+                live.Cancel();
+                Assert.That(source.clip, Is.Null);
+                Assert.That(recorded.Play(clip, receipt), Is.True);
+                Assert.That(old.TryAccept(Pcm(Rate, Rate)), Is.True);
+                yield return null;
+                yield return null;
+                PresentBoth();
+                Assert.That(source.clip, Is.SameAs(clip));
+                Assert.That(output.Open, Is.EqualTo(0.75f));
+                Assert.That(output.Prediction, Is.Null);
+                Assert.That(output.ResetCount, Is.EqualTo(3 * pass + 2));
+                recorded.Cancel();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator LiveLosingAnActiveClipDoesNotStopOrResetTheNewOwner()
+        {
+            var live = go.AddComponent<StreamingSpeechPlayer>();
+            var source = go.GetComponent<AudioSource>();
+            StartLive(live);
+            float deadline = Time.realtimeSinceStartup + 4;
+            while (output.Prediction == null && Time.realtimeSinceStartup < deadline) yield return null;
+            Assert.That(output.Prediction?.viseme, Is.EqualTo("U"));
+            source.clip = clip;
+            source.Play();
+            output.Apply(0.5f, null, 0, Rate);
+            yield return null;
+            yield return null;
+            Assert.That(live.EndState, Is.EqualTo("error"));
+            Assert.That(source.clip, Is.SameAs(clip));
+            Assert.That(source.isPlaying, Is.True);
+            Assert.That(output.ResetCount, Is.Zero);
+            Assert.That(output.Open, Is.EqualTo(0.5f));
         }
 
         private static SpeechAnimationStreamBuffer SealedAudio(int rate)

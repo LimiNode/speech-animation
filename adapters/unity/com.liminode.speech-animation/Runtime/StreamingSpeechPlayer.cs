@@ -11,7 +11,7 @@ namespace LimiNode.SpeechAnimation
         private AudioClip clip;
         private ISpeechMouthOutput sink;
         private SpeechAnimationStreamBuffer request;
-        private AudioClip initialClip;
+        private UnityEngine.Audio.AudioResource initialResource;
 
         public bool AnimateMouth { get => animateMouth; set => animateMouth = value; }
         public long LastPlayedSample { get; private set; } = -1;
@@ -25,22 +25,30 @@ namespace LimiNode.SpeechAnimation
         {
             Cancel();
             source = GetComponent<AudioSource>();
-            initialClip = source.clip;
+            initialResource = source.resource;
             sink = target ?? (output != null ? output : GetComponent<ISpeechMouthOutput>());
             EndState = null;
             LastPlayedSample = -1;
             PlayedPcmBeforeEnd = false;
-            return request = new SpeechAnimationStreamBuffer();
+            var handle = request = new SpeechAnimationStreamBuffer();
+            if (SourceConflict) Finish("error");
+            return handle;
         }
+
+        // Before the first PCM we only have a reservation on an idle source.
+        // Losing it also loses permission to reset the next owner's pose.
+        private bool SourceConflict => clip == null
+            ? source.resource != initialResource || (initialResource != null && source.isPlaying)
+            : source.clip != clip;
 
         private void LateUpdate()
         {
             if (request == null) return;
+            if (SourceConflict) { Finish("error"); return; }
             string end = request.EndState;
             if (end == "cancelled" || end == "error") { Finish(end); return; }
             if (clip == null)
             {
-                if (source.isPlaying || source.clip != initialClip) { Finish("error"); return; }
                 if (!request.HasPcm)
                 {
                     if (end == "completed") Finish(end);
@@ -57,7 +65,6 @@ namespace LimiNode.SpeechAnimation
                 source.Play();
                 return;
             }
-            if (source.clip != clip) { Finish("error"); return; }
             int cursor = source.timeSamples;
             if (request.ShouldStop(cursor)) { Finish("completed"); return; }
             if (!source.isPlaying) { Finish("error"); return; }
@@ -77,8 +84,10 @@ namespace LimiNode.SpeechAnimation
         private void Finish(string end)
         {
             if (request == null) return;
+            var released = SourceConflict ? null : sink;
+            sink = null;
             request = null;
-            initialClip = null;
+            initialResource = null;
             EndState = end;
             if (clip != null)
             {
@@ -86,8 +95,6 @@ namespace LimiNode.SpeechAnimation
                 Destroy(clip);
                 clip = null;
             }
-            var released = sink;
-            sink = null;
             released?.ResetMouth();
         }
     }

@@ -24,6 +24,11 @@ To animate an avatar, supply an AudioClip with its matching schema v1 receipt
 or a stream of PCM and cues. A WAV alone does not produce visemes. Implement
 `ISpeechMouthOutput` or use the optional **VRM 0.x** adapter (UniVRM 0.131.4).
 The base package needs neither a TTS engine nor a native build.
+For Inspector playback, disable **Play On Awake** and **Loop**. When
+switching between recorded and live speech on the same avatar, cancel
+the current player first. See the [package guide](adapters/unity/com.liminode.speech-animation/README.md)
+for source ownership, pause limitations and Unity Test Runner setup.
+The CMake CI jobs below exercise the C++ code only.
 
 ## v0 usage
 
